@@ -1,712 +1,371 @@
-package com.example.client;
-
-import com.mojang.blaze3d.platform.InputConstants;
-import net.fabricmc.api.ClientModInitializer;
-import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
-import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
-import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
-import net.minecraft.client.AttackIndicatorStatus;
-import net.minecraft.client.CameraType;
-import net.minecraft.client.CloudStatus;
-import net.minecraft.client.GraphicsStatus;
-import net.minecraft.client.KeyMapping;
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.Options;
-import net.minecraft.client.ParticleStatus;
-import net.minecraft.client.Screenshot;
-import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.multiplayer.PlayerInfo;
-import net.minecraft.client.player.LocalPlayer;
-import net.minecraft.core.BlockPos;
-import net.minecraft.network.chat.Component;
-import net.minecraft.resources.ResourceKey;
-import net.minecraft.world.InteractionResult;
-import net.minecraft.world.effect.MobEffectInstance;
-import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
-import net.minecraft.world.entity.effect.MobEffects;
-import net.minecraft.world.level.Level;
-import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.Vec3;
-import org.lwjgl.glfw.GLFW;
-
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
-import java.util.UUID;
-
-public class FpsBoost implements ClientModInitializer {
-	static final int ACCENT = 0xFF66FFAA;
-	static KeyMapping menuKey, zoomKey, screenshotKey, perspectiveKey, addWaypointKey, clearWaypointsKey;
-
-	static QualityCat quality;
-	static HudCat hud;
-	static VisualCat visual;
-	static PvpCat pvp;
-
-	static int frames = 0;
-	static int fpsValue = 0;
-	static long fpsStart = 0;
-	static boolean zooming = false;
-	static int normalFov = -1;
-	static long hitMarkerUntil = 0;
-	static boolean sprintToggledOn = false;
-	static boolean autoPerspectiveActive = false;
-	static final List<Waypoint> waypoints = new ArrayList<>();
-	static final Set<UUID> knownPlayers = new HashSet<>();
-	static boolean playerSetReady = false;
-	static LocalPlayer lastPlayer = null;
-
-	static class Waypoint {
-		String name;
-		double x, y, z;
-		ResourceKey<Level> dim;
-
-		Waypoint(String name, double x, double y, double z, ResourceKey<Level> dim) {
-			this.name = name;
-			this.x = x;
-			this.y = y;
-			this.z = z;
-			this.dim = dim;
-		}
-	}
-
-	@Override
-	public void onInitializeClient() {
-		menuKey = key("FPS Boost Menu", GLFW.GLFW_KEY_RIGHT_SHIFT);
-		zoomKey = key("Zoom", GLFW.GLFW_KEY_C);
-		screenshotKey = key("Ekran Goruntusu", GLFW.GLFW_KEY_F9);
-		perspectiveKey = key("Perspektif Degistir", GLFW.GLFW_KEY_N);
-		addWaypointKey = key("Waypoint Ekle", GLFW.GLFW_KEY_U);
-		clearWaypointsKey = key("Waypointleri Temizle", GLFW.GLFW_KEY_P);
-
-		quality = new QualityCat();
-		hud = new HudCat();
-		visual = new VisualCat();
-		pvp = new PvpCat();
-
-		ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
-		HudRenderCallback.EVENT.register((g, delta) -> renderHud(g));
-
-		AttackEntityCallback.EVENT.register((player, world, hand, entity, hit) -> {
-			if (world.isClientSide() && pvp.hitIndicator.value) {
-				hitMarkerUntil = System.currentTimeMillis() + 220;
-			}
-			return InteractionResult.PASS;
-		});
-	}
-
-	void onTick(Minecraft mc) {
-		LocalPlayer p = mc.player;
-		if (p == null) {
-			lastPlayer = null;
-			playerSetReady = false;
-			return;
-		}
-		if (p != lastPlayer) {
-			lastPlayer = p;
-			playerSetReady = false;
-			knownPlayers.clear();
-		}
-
-		while (menuKey.consumeClick()) {
-			if (mc.screen == null) mc.setScreen(new BoostScreen());
-		}
-
-		quality.onTick(mc);
-		pvp.applyIndicator(mc);
-
-		if (visual.fullbright.value) {
-			p.addEffect(new MobEffectInstance(MobEffects.NIGHT_VISION, 1000, 0, false, false, false));
-		}
-
-		if (mc.screen != null) return;
-
-		long win = mc.getWindow().getWindow();
-		boolean zoomDown = isKeyDown(win, zoomKey);
-		if (zoomDown && !zooming) {
-			normalFov = mc.options.fov().get();
-			mc.options.fov().set((int) visual.zoomFov.value);
-			zooming = true;
-		} else if (!zoomDown && zooming) {
-			if (normalFov > 0) mc.options.fov().set(normalFov);
-			zooming = false;
-		}
-
-		while (screenshotKey.consumeClick()) {
-			try {
-				Screenshot.grab(mc.gameDirectory, null, mc.getMainRenderTarget(),
-					msg -> mc.execute(() -> p.displayClientMessage(msg, false)));
-			} catch (Throwable ignored) {
-			}
-		}
-
-		while (perspectiveKey.consumeClick()) {
-			CameraType c = mc.options.getCameraType();
-			CameraType next = c == CameraType.FIRST_PERSON ? CameraType.THIRD_PERSON_BACK
-				: c == CameraType.THIRD_PERSON_BACK ? CameraType.THIRD_PERSON_FRONT
-				: CameraType.FIRST_PERSON;
-			mc.options.setCameraType(next);
-		}
-
-		while (addWaypointKey.consumeClick()) {
-			if (mc.level != null) {
-				waypoints.add(new Waypoint("WP" + (waypoints.size() + 1), p.getX(), p.getY(), p.getZ(),
-					mc.level.dimension()));
-				p.displayClientMessage(Component.literal("Waypoint eklendi"), true);
-			}
-		}
-		while (clearWaypointsKey.consumeClick()) {
-			waypoints.clear();
-			p.displayClientMessage(Component.literal("Waypointler silindi"), true);
-		}
-
-		if (pvp.toggleSprint.value) {
-			while (mc.options.keySprint.consumeClick()) {
-				sprintToggledOn = !sprintToggledOn;
-			}
-			if (sprintToggledOn && mc.options.keyUp.isDown() && !p.isShiftKeyDown()
-					&& p.getFoodData().getFoodLevel() > 6) {
-				p.setSprinting(true);
-			}
-		}
-
-		if (pvp.autoPerspective.value) {
-			if (p.isFallFlying() && mc.options.getCameraType() == CameraType.FIRST_PERSON) {
-				mc.options.setCameraType(CameraType.THIRD_PERSON_BACK);
-				autoPerspectiveActive = true;
-			} else if (!p.isFallFlying() && autoPerspectiveActive
-					&& mc.options.getCameraType() == CameraType.THIRD_PERSON_BACK) {
-				mc.options.setCameraType(CameraType.FIRST_PERSON);
-				autoPerspectiveActive = false;
-			}
-		}
-
-		if (pvp.playerNotifier.value && mc.level != null) {
-			for (Player o : mc.level.players()) {
-				if (o == p) continue;
-				if (!knownPlayers.contains(o.getUUID())) {
-					knownPlayers.add(o.getUUID());
-					if (playerSetReady) {
-						p.displayClientMessage(Component.literal(
-							"Oyuncu yaklasti: " + o.getName().getString()), false);
-					}
-				}
-			}
-			playerSetReady = true;
-		}
-	}
-
-						// =====================================================
-	//  YARDIMCILAR
-	// =====================================================
-	static KeyMapping key(String name, int code) {
-		return KeyBindingHelper.registerKeyBinding(new KeyMapping(
-			name, InputConstants.Type.KEYSYM, code, "FPS Boost"));
-	}
-
-	static boolean isKeyDown(long win, KeyMapping km) {
-		InputConstants.Key k = km.getKey();
-		if (k.getType() != InputConstants.Type.KEYSYM) return km.isDown();
-		return GLFW.glfwGetKey(win, k.getValue()) == GLFW.GLFW_PRESS;
-	}
-
-	static double[] project(Vec3 cam, float yawDeg, float pitchDeg, double fovDeg, int w, int h, double tx, double ty, double tz) {
-		double yaw = Math.toRadians(yawDeg);
-		double pit = Math.toRadians(pitchDeg);
-		double sy = Math.sin(yaw);
-		double cy = Math.cos(yaw);
-		double sp = Math.sin(pit);
-		double cp = Math.cos(pit);
-		double rx = tx - cam.x;
-		double ry = ty - cam.y;
-		double rz = tz - cam.z;
-		double zc = rx * (-sy * cp) + ry * (-sp) + rz * (cy * cp);
-		if (zc < 0.05) return null;
-		double xc = rx * (-cy) + rz * (-sy);
-		double yc = rx * (-sy * sp) + ry * cp + rz * (cy * sp);
-		double th = Math.tan(Math.toRadians(fovDeg) / 2.0);
-		double aspect = (double) w / (double) h;
-		double sx = w / 2.0 + (xc / (zc * th * aspect)) * (w / 2.0);
-		double sy2 = h / 2.0 - (yc / (zc * th)) * (h / 2.0);
-		return new double[] { sx, sy2 };
-	}
-
-	static void drawLine(GuiGraphics g, int x0, int y0, int x1, int y1, int color) {
-		int steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0));
-		if (steps > 1500 || steps < 0) return;
-		if (steps == 0) {
-			g.fill(x0, y0, x0 + 1, y0 + 1, color);
-			return;
-		}
-		for (int i = 0; i <= steps; i++) {
-			int x = x0 + (x1 - x0) * i / steps;
-			int y = y0 + (y1 - y0) * i / steps;
-			g.fill(x, y, x + 1, y + 1, color);
-		}
-	}
-
-	// =====================================================
-	//  AYAR SINIFLARI
-	// =====================================================
-	static class BoolSetting {
-		final String name;
-		boolean value;
-
-		BoolSetting(String name, boolean value) {
-			this.name = name;
-			this.value = value;
-		}
-	}
-
-	static class IntSetting {
-		final String name;
-		float value;
-		final float min;
-		final float max;
-
-		IntSetting(String name, float value, float min, float max) {
-			this.name = name;
-			this.value = value;
-			this.min = min;
-			this.max = max;
-		}
-	}
-
-	static abstract class Cat {
-		final String title;
-		final List<Object> rows = new ArrayList<>();
-
-		Cat(String title) {
-			this.title = title;
-		}
-
-		BoolSetting b(String n, boolean def) {
-			BoolSetting s = new BoolSetting(n, def);
-			rows.add(s);
-			return s;
-		}
-
-		IntSetting f(String n, float def, float min, float max) {
-			IntSetting s = new IntSetting(n, def, min, max);
-			rows.add(s);
-			return s;
-		}
-	}
-
-	static class QualityCat extends Cat {
-		BoolSetting fastGraphics = b("Hizli grafik", true);
-		BoolSetting noClouds = b("Bulutlari kapat", true);
-		BoolSetting minParticles = b("Partikulleri azalt", true);
-		BoolSetting noShadows = b("Varlik golgesi kapat", true);
-		BoolSetting noBiomeBlend = b("Biyom gecisi kapat", true);
-		BoolSetting lowMipmap = b("Mipmap dusur", true);
-		BoolSetting noVsync = b("VSync kapat", true);
-		BoolSetting uncapFps = b("FPS siniri kaldir", false);
-		IntSetting renderDist = f("Gorus mesafesi", 10f, 2f, 32f);
-		IntSetting entityDist = f("Varlik mesafesi (%)", 75f, 25f, 500f);
-		IntSetting maxFps = f("Max FPS", 240f, 30f, 260f);
-		IntSetting guiScale = f("GUI olcegi (0=oto)", 0f, 0f, 4f);
-		IntSetting gamma = f("Parlaklik", 50f, 0f, 100f);
-
-		int tick = 0;
-		boolean applied = false;
-
-		QualityCat() {
-			super("Kalite");
-		}
-
-		void onTick(Minecraft mc) {
-			tick++;
-			if (tick % 60 != 0 && applied) return;
-			applied = true;
-			Options o = mc.options;
-			o.renderDistance().set((int) renderDist.value);
-			o.entityDistanceScaling().set(entityDist.value / 100.0);
-			if (fastGraphics.value) o.graphicsMode().set(GraphicsStatus.FAST);
-			if (noClouds.value) o.cloudStatus().set(CloudStatus.OFF);
-			if (minParticles.value) o.particles().set(ParticleStatus.MINIMAL);
-			if (noShadows.value) o.entityShadows().set(false);
-			if (noBiomeBlend.value) o.biomeBlendRadius().set(0);
-			if (lowMipmap.value) o.mipmapLevels().set(0);
-			o.enableVsync().set(!noVsync.value);
-			o.framerateLimit().set(uncapFps.value ? 260 : (int) maxFps.value);
-			o.guiScale().set((int) guiScale.value);
-			o.gamma().set(gamma.value / 100.0);
-		}
-	}
-
-	static class HudCat extends Cat {
-		BoolSetting fps = b("FPS sayaci", true);
-		BoolSetting ping = b("Ping", true);
-		BoolSetting memory = b("RAM kullanimi", false);
-		BoolSetting totemCounter = b("Totem sayaci", true);
-		BoolSetting watermark = b("Isim yazisi", true);
-
-		HudCat() {
-			super("HUD");
-		}
-	}
-
-	static class VisualCat extends Cat {
-		BoolSetting fullbright = b("Fullbright", false);
-		BoolSetting blockOverlay = b("Blok vurgusu", false);
-		BoolSetting blockIndicator = b("Blok bilgisi", true);
-		BoolSetting waypointsShow = b("Waypointleri goster", true);
-		BoolSetting chunkBorders = b("Chunk sinirlari", false);
-		BoolSetting crosshair = b("Ozel nisangah noktasi", false);
-		IntSetting zoomFov = f("Zoom FOV", 25f, 5f, 70f);
-
-		VisualCat() {
-			super("Gorsel");
-		}
-	}
-
-	static class PvpCat extends Cat {
-		BoolSetting hitIndicator = b("Vurus gostergesi", true);
-		BoolSetting hideAttackIndicator = b("Saldiri gostergesini gizle", false);
-		BoolSetting toggleSprint = b("Toggle sprint", false);
-		BoolSetting autoPerspective = b("Oto 3.sahis (elytra)", false);
-		BoolSetting lowHealthWarn = b("Dusuk can uyarisi", true);
-		IntSetting lowHealthThreshold = f("Uyari esigi (can)", 6f, 1f, 20f);
-		BoolSetting playerNotifier = b("Oyuncu bildirimi", true);
-
-		PvpCat() {
-			super("PvP");
-		}
-
-		void applyIndicator(Minecraft mc) {
-			mc.options.attackIndicator().set(
-				hideAttackIndicator.value ? AttackIndicatorStatus.OFF : AttackIndicatorStatus.CROSSHAIR);
-		}
-	}
-
-	// =====================================================
-	//  HUD CIZIMI
-	// =====================================================
-	static void renderHud(GuiGraphics g) {
-		Minecraft mc = Minecraft.getInstance();
-		frames++;
-		long now = System.currentTimeMillis();
-		if (now - fpsStart >= 1000) {
-			fpsValue = frames;
-			frames = 0;
-			fpsStart = now;
-		}
-		if (mc.player == null || mc.options.hideGui) return;
-		LocalPlayer me = mc.player;
-		int sw = mc.getWindow().getGuiScaledWidth();
-		int sh = mc.getWindow().getGuiScaledHeight();
-
-		if (hud.watermark.value) {
-			String t = "FPS Boost";
-			g.fill(3, 3, 3 + mc.font.width(t) + 8, 15, 0xA0101810);
-			g.fill(3, 3, 5, 15, ACCENT);
-			g.drawString(mc.font, t, 8, 6, ACCENT);
-		}
-
-			List<String> lines = new ArrayList<>();
-		if (hud.fps.value) lines.add("FPS: " + fpsValue);
-		if (hud.ping.value && mc.getConnection() != null) {
-			PlayerInfo pi = mc.getConnection().getPlayerInfo(me.getUUID());
-			if (pi != null) lines.add("Ping: " + pi.getLatency() + " ms");
-		}
-		if (hud.memory.value) {
-			Runtime rt = Runtime.getRuntime();
-			long used = (rt.totalMemory() - rt.freeMemory()) / 1048576L;
-			long max = rt.maxMemory() / 1048576L;
-			lines.add("RAM: " + used + " / " + max + " MB");
-		}
-		if (hud.totemCounter.value) {
-			int n = 0;
-			for (int i = 0; i < me.getInventory().getContainerSize(); i++) {
-				ItemStack st = me.getInventory().getItem(i);
-				if (st.is(Items.TOTEM_OF_UNDYING)) n += st.getCount();
-			}
-			lines.add("Totem: " + n);
-		}
-		int iy = 20;
-		for (String line : lines) {
-			int w = mc.font.width(line) + 6;
-			g.fill(3, iy, 3 + w, iy + 11, 0x90000000);
-			g.drawString(mc.font, line, 8, iy + 2, 0xFFE0E0E0);
-			iy += 11;
-		}
-
-		if (visual.blockIndicator.value && mc.hitResult instanceof BlockHitResult bhr
-				&& mc.level != null && !bhr.getBlockPos().equals(BlockPos.ZERO)) {
-			BlockPos bp = bhr.getBlockPos();
-			BlockState st = mc.level.getBlockState(bp);
-			if (!st.isAir()) {
-				String t = st.getBlock().getName().getString() + "  " + bp.getX() + " " + bp.getY() + " " + bp.getZ();
-				g.drawString(mc.font, t, sw / 2 - mc.font.width(t) / 2, sh / 2 + 14, ACCENT);
-			}
-		}
-
-		if (visual.blockOverlay.value && mc.hitResult instanceof BlockHitResult bhr && mc.level != null) {
-			BlockPos bp = bhr.getBlockPos();
-			if (!mc.level.getBlockState(bp).isAir()) {
-				drawBoxAt(g, mc, me, bp.getX(), bp.getY(), bp.getZ(), 1.0, 0x8066FFAA, sw, sh);
-			}
-		}
-
-		if (visual.chunkBorders.value && mc.level != null) {
-			int cx = (me.blockPosition().getX() >> 4) * 16;
-			int cz = (me.blockPosition().getZ() >> 4) * 16;
-			Vec3 cam = me.getEyePosition();
-			float yaw = me.getViewYRot(1f);
-			float pitch = me.getViewXRot(1f);
-			double fov = mc.options.fov().get();
-			int[][] corners = { { cx, cz }, { cx + 16, cz }, { cx, cz + 16 }, { cx + 16, cz + 16 } };
-			double baseY = me.getY();
-			for (int[] c : corners) {
-				double[] p0 = project(cam, yaw, pitch, fov, sw, sh, c[0], baseY - 6, c[1]);
-				double[] p1 = project(cam, yaw, pitch, fov, sw, sh, c[0], baseY + 6, c[1]);
-				if (p0 != null && p1 != null) {
-					drawLine(g, (int) p0[0], (int) p0[1], (int) p1[0], (int) p1[1], 0xFFFFFF55);
-				}
-			}
-		}
-
-		if (visual.waypointsShow.value && mc.level != null) {
-			Vec3 cam = me.getEyePosition();
-			float yaw = me.getViewYRot(1f);
-			float pitch = me.getViewXRot(1f);
-			double fov = mc.options.fov().get();
-			for (Waypoint wp : waypoints) {
-				if (!wp.dim.equals(mc.level.dimension())) continue;
-				double[] sp = project(cam, yaw, pitch, fov, sw, sh, wp.x, wp.y + 1, wp.z);
-				if (sp == null) continue;
-				int x = (int) sp[0];
-				int y = (int) sp[1];
-				double dist = me.position().distanceTo(new Vec3(wp.x, wp.y, wp.z));
-				String t = wp.name + " (" + (int) dist + "m)";
-				g.fill(x - 3, y - 3, x + 3, y + 3, 0xFFFFCC55);
-				g.drawString(mc.font, t, x - mc.font.width(t) / 2, y - 14, 0xFFFFCC55);
-			}
-		}
-
-		if (visual.crosshair.value) {
-			int cx = sw / 2;
-			int cy = sh / 2;
-			g.fill(cx - 1, cy - 1, cx + 1, cy + 1, ACCENT);
-		}
-
-		if (pvp.hitIndicator.value && now < hitMarkerUntil) {
-			int cx = sw / 2;
-			int cy = sh / 2;
-			int a = (int) (255 * (hitMarkerUntil - now) / 220.0);
-			int col = (a << 24) | 0xFF4444;
-			g.fill(cx - 12, cy - 1, cx - 6, cy + 1, col);
-			g.fill(cx + 6, cy - 1, cx + 12, cy + 1, col);
-			g.fill(cx - 1, cy - 12, cx + 1, cy - 6, col);
-			g.fill(cx - 1, cy + 6, cx + 1, cy + 12, col);
-		}
-
-		if (pvp.lowHealthWarn.value && me.getHealth() <= pvp.lowHealthThreshold.value && me.isAlive()) {
-			float pulse = (float) (Math.sin(now / 150.0) * 0.5 + 0.5);
-			int a = (int) (70 * pulse);
-			int col = (a << 24) | 0xFF0000;
-			g.fill(0, 0, sw, 4, col);
-			g.fill(0, sh - 4, sw, sh, col);
-			g.fill(0, 0, 4, sh, col);
-			g.fill(sw - 4, 0, sw, sh, col);
-		}
-	}
-
-	static void drawBoxAt(GuiGraphics g, Minecraft mc, LocalPlayer me, double bx, double by, double bz,
-			double size, int color, int sw, int sh) {
-		Vec3 cam = me.getEyePosition();
-		float yaw = me.getViewYRot(1f);
-		float pitch = me.getViewXRot(1f);
-		double fov = mc.options.fov().get();
-		double minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
-		for (int i = 0; i < 8; i++) {
-			double cx = bx + ((i & 1) == 0 ? 0 : size);
-			double cy = by + ((i & 2) == 0 ? 0 : size);
-			double cz = bz + ((i & 4) == 0 ? 0 : size);
-			double[] sp = project(cam, yaw, pitch, fov, sw, sh, cx, cy, cz);
-			if (sp == null) return;
-			minX = Math.min(minX, sp[0]);
-			minY = Math.min(minY, sp[1]);
-			maxX = Math.max(maxX, sp[0]);
-			maxY = Math.max(maxY, sp[1]);
-		}
-		if (maxX - minX > sw * 3 || maxY - minY > sh * 3) return;
-		g.fill((int) minX, (int) minY, (int) maxX, (int) minY + 1, color);
-		g.fill((int) minX, (int) maxY, (int) maxX, (int) maxY + 1, color);
-		g.fill((int) minX, (int) minY, (int) minX + 1, (int) maxY, color);
-		g.fill((int) maxX, (int) minY, (int) maxX + 1, (int) maxY, color);
-	}
-
-	// =====================================================
-	//  MENU (sekmeli, kaydirmali)
-	// =====================================================
-	static Cat[] CATS() {
-		return new Cat[] { quality, hud, visual, pvp };
-	}
-
-	static class Row {
-		final int type;
-		final Object setting;
-		final int y;
-
-		Row(int type, Object setting, int y) {
-			this.type = type;
-			this.setting = setting;
-			this.y = y;
-		}
-	}
-
-	public static class BoostScreen extends Screen {
-		static int tabIndex = 0;
-		double scroll = 0;
-		int pw, px, top, bottom;
-		IntSetting dragSetting = null;
-
-		public BoostScreen() {
-			super(Component.literal("FPS Boost"));
-		}
-
-		@Override
-		public boolean isPauseScreen() {
-			return false;
-		}
-
-		private void calc() {
-			pw = Math.min(280, this.width - 8);
-			px = (this.width - pw) / 2;
-			top = 40;
-			bottom = this.height - 6;
-		}
-
-		@Override
-		protected void init() {
-			calc();
-			Cat[] cats = CATS();
-			int tabW = pw / cats.length;
-			for (int t = 0; t < cats.length; t++) {
-				final int idx = t;
-				addRenderableWidget(Button.builder(Component.literal(cats[t].title), b -> {
-					tabIndex = idx;
-					scroll = 0;
-				}).bounds(px + t * tabW, 6, tabW - 2, 18).build());
-			}
-			addRenderableWidget(Button.builder(Component.literal("Kapat"), b -> onClose())
-				.bounds(px, bottom + 0, 0, 0).build()).visible = false;
-		}
-
-		private List<Row> rows() {
-			List<Row> list = new ArrayList<>();
-			Cat cat = CATS()[tabIndex];
-			int y = 0;
-			for (Object o : cat.rows) {
-				list.add(new Row(o instanceof BoolSetting ? 0 : 1, o, y));
-				y += 16;
-			}
-			return list;
-		}
-
-							@Override
-		public void render(GuiGraphics g, int mx, int my, float pt) {
-			calc();
-			g.fill(0, 0, this.width, this.height, 0x99000000);
-			g.fill(px, top, px + pw, bottom, 0xD00C0816);
-			List<Row> rows = rows();
-			int contentH = rows.isEmpty() ? 0 : rows.get(rows.size() - 1).y + 16;
-			double maxScroll = Math.max(0, contentH - (bottom - top));
-			if (scroll > maxScroll) scroll = maxScroll;
-			if (scroll < 0) scroll = 0;
-			g.enableScissor(px, top, px + pw, bottom);
-			for (Row r : rows) {
-				int ry = top + r.y - (int) scroll;
-				if (ry + 15 < top || ry > bottom) continue;
-				drawRow(g, r, ry);
-			}
-			g.disableScissor();
-			super.render(g, mx, my, pt);
-		}
-
-		private void drawRow(GuiGraphics g, Row r, int ry) {
-			if (r.type == 0) {
-				BoolSetting b = (BoolSetting) r.setting;
-				g.fill(px + 4, ry, px + pw - 4, ry + 14, 0xFF14102A);
-				g.drawString(this.font, b.name, px + 8, ry + 3, 0xFFCCCCCC);
-				String t = b.value ? "ACIK" : "KAPALI";
-				g.drawString(this.font, t, px + pw - 10 - this.font.width(t), ry + 3,
-					b.value ? 0xFF7CFFB0 : 0xFFFF7C7C);
-			} else {
-				IntSetting f = (IntSetting) r.setting;
-				int x0 = px + 4;
-				int x1 = px + pw - 4;
-				g.fill(x0, ry, x1, ry + 14, 0xFF14102A);
-				float frac = (f.value - f.min) / (f.max - f.min);
-				g.fill(x0, ry, x0 + (int) ((x1 - x0) * frac), ry + 14, 0xFF2F6B55);
-				g.drawString(this.font, f.name + ": " + String.format("%.0f", f.value), x0 + 4, ry + 3, 0xFFFFFFFF);
-			}
-		}
-
-		private void setSlider(IntSetting fs, double mx) {
-			double x0 = px + 4;
-			double x1 = px + pw - 4;
-			double frac = Math.max(0.0, Math.min(1.0, (mx - x0) / (x1 - x0)));
-			fs.value = (float) (fs.min + frac * (fs.max - fs.min));
-		}
-
-		@Override
-		public boolean mouseClicked(double mx, double my, int button) {
-			calc();
-			dragSetting = null;
-			if (my >= top && my < bottom && mx >= px && mx < px + pw) {
-				for (Row r : rows()) {
-					int ry = top + r.y - (int) scroll;
-					if (r.type == 1 && my >= ry && my < ry + 14) {
-						dragSetting = (IntSetting) r.setting;
-						setSlider(dragSetting, mx);
-						return true;
-					}
-				}
-			}
-			return super.mouseClicked(mx, my, button);
-		}
-
-		@Override
-		public boolean mouseDragged(double mx, double my, int button, double dx, double dy) {
-			if (dragSetting != null) {
-				setSlider(dragSetting, mx);
-				return true;
-			}
-			return super.mouseDragged(mx, my, button, dx, dy);
-		}
-
-		@Override
-		public boolean mouseReleased(double mx, double my, int button) {
-			if (dragSetting != null) {
-				dragSetting = null;
-				return true;
-			}
-			if (my >= top && my < bottom && mx >= px && mx < px + pw) {
-				for (Row r : rows()) {
-					int ry = top + r.y - (int) scroll;
-					if (r.type == 0 && my >= ry && my < ry + 14) {
-						((BoolSetting) r.setting).value = !((BoolSetting) r.setting).value;
-						return true;
-					}
-				}
-			}
-			return super.mouseReleased(mx, my, button);
-		}
-
-		@Override
-		public boolean mouseScrolled(double mx, double my, double sx, double sy) {
-			scroll -= sy * 14;
-			return true;
-		}
-	}
-}
+name: Kedi5Client
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.8' }
+      - name: Dosyalari olustur
+        run: |
+          mkdir -p $(dirname settings.gradle)
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+            repositories { maven { url = 'https://maven.fabricmc.net/' }; gradlePluginPortal() }
+          }
+          rootProject.name = 'kedi5client'
+          EOF
+          mkdir -p $(dirname build.gradle)
+          cat > build.gradle <<'EOF'
+          plugins { id 'fabric-loom' version '1.6-SNAPSHOT' }
+          version = '0.1.0'
+          dependencies {
+            minecraft 'com.mojang:minecraft:1.20.1'
+            mappings 'net.fabricmc:yarn:1.20.1+build.10:v2'
+            modImplementation 'net.fabricmc:fabric-loader:0.15.11'
+            modImplementation 'net.fabricmc.fabric-api:fabric-api:0.92.2+1.20.1'
+          }
+          tasks.withType(JavaCompile).configureEach { options.release = 17; options.encoding = 'UTF-8' }
+          EOF
+          mkdir -p $(dirname src/main/resources/fabric.mod.json)
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1, "id": "kedi5client", "version": "0.1.0", "name": "Kedi5Client",
+            "environment": "client",
+            "entrypoints": { "client": ["com.kedi5.Kedi5Client"] },
+            "mixins": ["kedi5.mixins.json"],
+            "depends": { "minecraft": "1.20.1", "fabric-api": "*" }
+          }
+          EOF
+          mkdir -p $(dirname src/main/resources/kedi5.mixins.json)
+          cat > src/main/resources/kedi5.mixins.json <<'EOF'
+          {
+            "required": true, "package": "com.kedi5.mixin", "compatibilityLevel": "JAVA_17",
+            "client": ["WorldMixin", "ParticleMixin", "EntityMixin", "FogMixin", "CameraMixin", "OverlayMixin", "BossMixin", "HudMixin", "LabelMixin", "BeaconMixin", "TimeMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          EOF
+          mkdir -p $(dirname src/main/java/com/kedi5/Kedi5Client.java)
+          cat > src/main/java/com/kedi5/Kedi5Client.java <<'EOF'
+          package com.kedi5;
+          import java.nio.file.*;
+          import java.util.*;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.entity.effect.StatusEffectInstance;
+          import net.minecraft.entity.effect.StatusEffects;
+          import net.minecraft.item.ItemStack;
+          import org.lwjgl.glfw.GLFW;
+
+          public class Kedi5Client implements ClientModInitializer {
+            public static final String[] NAMES = {"Gunes/ay yok", "Bulut yok", "Yagmur yok", "Partikul yok", "Mob gizle",
+              "Esya gizle", "Sis yok", "XP topu gizle", "Zirhlik gizle", "Ates perdesi yok", "Hasar sallanma yok",
+              "FPS/CPS", "Koordinat", "Ping", "Saat", "Tus goster", "Zirh goster", "Iksir sure",
+              "Toggle sprint", "Gece gorusu", "Zoom",
+              "Bossbar yok", "Skor tablosu yok", "Isim etiketi yok", "Beacon isini yok", "Tablo/cerceve yok",
+              "Vinyet yok", "Hep gunduz", "Hiz", "Sunucu IP", "RAM", "Yon", "Oyuncu sayisi", "Ok sayisi"};
+            public static final boolean[] ON = new boolean[NAMES.length];
+            private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("kedi5.txt");
+            private final Deque<Long> clicks = new ArrayDeque<>();
+            private boolean wasDown, sprinting, vision;
+
+            public static void save() {
+              StringBuilder s = new StringBuilder();
+              for (boolean b : ON) s.append(b ? '1' : '0');
+              try { Files.writeString(FILE, s); } catch (Exception e) { e.printStackTrace(); }
+            }
+
+            private static void load() {
+              ON[11] = true;
+              try {
+                String s = Files.readString(FILE);
+                for (int i = 0; i < Math.min(s.length(), ON.length); i++) ON[i] = s.charAt(i) == '1';
+              } catch (Exception ignored) { }
+            }
+
+            private static KeyBinding key(String name, int code) {
+              return KeyBindingHelper.registerKeyBinding(new KeyBinding(name, code, "Kedi5Client"));
+            }
+
+            public void onInitializeClient() {
+              load();
+              KeyBinding menu = key("Kedi5 Menu", GLFW.GLFW_KEY_RIGHT_SHIFT);
+              KeyBinding zoom = key("Kedi5 Zoom", GLFW.GLFW_KEY_C);
+              ClientTickEvents.END_CLIENT_TICK.register(c -> {
+                while (menu.wasPressed()) c.setScreen(new MenuScreen());
+                while (zoom.wasPressed()) ON[20] = !ON[20];
+                boolean down = c.options.attackKey.isPressed();
+                long now = System.currentTimeMillis();
+                if (down && !wasDown) clicks.add(now);
+                wasDown = down;
+                while (!clicks.isEmpty() && now - clicks.peek() > 1000) clicks.poll();
+                if (c.player == null) return;
+                if (ON[18]) { c.options.sprintKey.setPressed(true); sprinting = true; }
+                else if (sprinting) { c.options.sprintKey.setPressed(false); sprinting = false; }
+                if (ON[19]) {
+                  c.player.addStatusEffect(new StatusEffectInstance(StatusEffects.NIGHT_VISION, 400, 0, false, false, false));
+                  vision = true;
+                } else if (vision) { c.player.removeStatusEffect(StatusEffects.NIGHT_VISION); vision = false; }
+              });
+              HudRenderCallback.EVENT.register((ctx, delta) -> hud(ctx));
+            }
+
+            private void hud(DrawContext ctx) {
+              MinecraftClient c = MinecraftClient.getInstance();
+              if (c.player == null) return;
+              int y = 4;
+              if (ON[11]) y = line(ctx, "FPS: " + c.getCurrentFps() + "  CPS: " + clicks.size(), y);
+              if (ON[12]) y = line(ctx, "XYZ: " + c.player.getBlockX() + " " + c.player.getBlockY() + " " + c.player.getBlockZ(), y);
+              if (ON[13] && c.getNetworkHandler() != null) {
+                var entry = c.getNetworkHandler().getPlayerListEntry(c.player.getUuid());
+                if (entry != null) y = line(ctx, "Ping: " + entry.getLatency() + " ms", y);
+              }
+              if (ON[14]) y = line(ctx, java.time.LocalTime.now().toString().substring(0, 5), y);
+              if (ON[17]) for (StatusEffectInstance e : c.player.getStatusEffects())
+                y = line(ctx, e.getEffectType().getName().getString() + " " + e.getDuration() / 20 + "s", y);
+              if (ON[28]) {
+                double dx = c.player.getX() - c.player.prevX, dz = c.player.getZ() - c.player.prevZ;
+                y = line(ctx, String.format("Hiz: %.1f blok/s", Math.sqrt(dx * dx + dz * dz) * 20), y);
+              }
+              if (ON[29] && c.getCurrentServerEntry() != null) y = line(ctx, "IP: " + c.getCurrentServerEntry().address, y);
+              if (ON[30]) {
+                Runtime r = Runtime.getRuntime();
+                y = line(ctx, "RAM: " + (r.totalMemory() - r.freeMemory()) / 1048576 + "/" + r.maxMemory() / 1048576 + " MB", y);
+              }
+              if (ON[31]) y = line(ctx, "Yon: " + c.player.getHorizontalFacing().asString(), y);
+              if (ON[32] && c.getNetworkHandler() != null) y = line(ctx, "Oyuncu: " + c.getNetworkHandler().getPlayerList().size(), y);
+              if (ON[33]) {
+                int arrows = 0;
+                for (int i = 0; i < c.player.getInventory().size(); i++) {
+                  ItemStack s = c.player.getInventory().getStack(i);
+                  if (s.getItem() instanceof net.minecraft.item.ArrowItem) arrows += s.getCount();
+                }
+                y = line(ctx, "Ok: " + arrows, y);
+              }
+              int w = ctx.getScaledWindowWidth();
+              if (ON[15]) {
+                var o = c.options;
+                box(ctx, "W", w - 46, 4, o.forwardKey);
+                box(ctx, "A", w - 68, 26, o.leftKey);
+                box(ctx, "S", w - 46, 26, o.backKey);
+                box(ctx, "D", w - 24, 26, o.rightKey);
+                box(ctx, "L", w - 68, 48, o.attackKey);
+                box(ctx, "R", w - 24, 48, o.useKey);
+                box(ctx, "_", w - 46, 48, o.jumpKey);
+              }
+              if (ON[16]) {
+                int ay = 74;
+                for (ItemStack s : c.player.getArmorItems()) {
+                  if (s.isEmpty()) continue;
+                  ctx.drawItem(s, w - 24, ay);
+                  ctx.drawItemInSlot(c.textRenderer, s, w - 24, ay);
+                  ay += 18;
+                }
+              }
+            }
+
+            private int line(DrawContext ctx, String s, int y) {
+              ctx.drawTextWithShadow(MinecraftClient.getInstance().textRenderer, s, 4, y, 0xFFFFFF);
+              return y + 10;
+            }
+
+            private void box(DrawContext ctx, String s, int x, int y, KeyBinding k) {
+              ctx.fill(x, y, x + 20, y + 20, k.isPressed() ? 0xCCFFAA00 : 0x80000000);
+              ctx.drawCenteredTextWithShadow(MinecraftClient.getInstance().textRenderer, s, x + 10, y + 6, 0xFFFFFF);
+            }
+          }
+          EOF
+          mkdir -p $(dirname src/main/java/com/kedi5/MenuScreen.java)
+          cat > src/main/java/com/kedi5/MenuScreen.java <<'EOF'
+          package com.kedi5;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.text.Text;
+
+          public class MenuScreen extends Screen {
+            private int page;
+            public MenuScreen() { super(Text.literal("Kedi5Client")); }
+
+            protected void init() {
+              for (int i = 0; i < 18 && page * 18 + i < Kedi5Client.ON.length; i++) {
+                final int n = page * 18 + i;
+                addDrawableChild(ButtonWidget.builder(label(n), b -> {
+                  Kedi5Client.ON[n] = !Kedi5Client.ON[n];
+                  b.setMessage(label(n));
+                  Kedi5Client.save();
+                }).dimensions(width / 2 - 171 + (i % 3) * 115, 22 + (i / 3) * 22, 112, 20).build());
+              }
+              addDrawableChild(ButtonWidget.builder(Text.literal("PATATES MODU"), b -> {
+                for (int i : new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 24, 25, 26}) Kedi5Client.ON[i] = true;
+                Kedi5Client.save();
+                clearAndInit();
+              }).dimensions(width / 2 - 154, 178, 150, 20).build());
+              addDrawableChild(ButtonWidget.builder(Text.literal("SONRAKI SAYFA"), b -> {
+                page = (page + 1) % ((Kedi5Client.ON.length + 17) / 18);
+                clearAndInit();
+              }).dimensions(width / 2 + 4, 178, 150, 20).build());
+            }
+
+            private Text label(int n) {
+              return Text.literal((Kedi5Client.ON[n] ? "\u00a7a" : "\u00a77") + Kedi5Client.NAMES[n]);
+            }
+
+            public void render(DrawContext ctx, int x, int y, float delta) {
+              renderBackground(ctx);
+              ctx.drawCenteredTextWithShadow(textRenderer, title, width / 2, 8, 0xFFFFFF);
+              super.render(ctx, x, y, delta);
+            }
+          }
+          EOF
+          mkdir -p $(dirname src/main/java/com/kedi5/mixin/WorldMixin.java)
+          cat > src/main/java/com/kedi5/mixin/WorldMixin.java <<'EOF'
+          package com.kedi5.mixin;
+          import com.kedi5.Kedi5Client;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.*;
+          @Mixin(net.minecraft.client.render.WorldRenderer.class)
+          public class WorldMixin {
+            @Inject(method = "renderSky*", at = @At("HEAD"), cancellable = true)
+            private void sky(CallbackInfo ci) { if (Kedi5Client.ON[0]) ci.cancel(); }
+            @Inject(method = "renderClouds*", at = @At("HEAD"), cancellable = true)
+            private void clouds(CallbackInfo ci) { if (Kedi5Client.ON[1]) ci.cancel(); }
+            @Inject(method = "renderWeather", at = @At("HEAD"), cancellable = true)
+            private void weather(CallbackInfo ci) { if (Kedi5Client.ON[2]) ci.cancel(); }
+          }
+          EOF
+          mkdir -p $(dirname src/main/java/com/kedi5/mixin/ParticleMixin.java)
+          cat > src/main/java/com/kedi5/mixin/ParticleMixin.java <<'EOF'
+          package com.kedi5.mixin;
+          import com.kedi5.Kedi5Client;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.*;
+          @Mixin(net.minecraft.client.particle.ParticleManager.class)
+          public class ParticleMixin {
+            @Inject(method = "addParticle(Lnet/minecraft/client/particle/Particle;)V", at = @At("HEAD"), cancellable = true)
+            private void particle(CallbackInfo ci) { if (Kedi5Client.ON[3]) ci.cancel(); }
+          }
+          EOF
+          mkdir -p $(dirname src/main/java/com/kedi5/mixin/EntityMixin.java)
+          cat > src/main/java/com/kedi5/mixin/EntityMixin.java <<'EOF'
+          package com.kedi5.mixin;
+          import com.kedi5.Kedi5Client;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.*;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.ItemEntity;
+          import net.minecraft.entity.mob.MobEntity;
+          @Mixin(net.minecraft.client.render.entity.EntityRenderDispatcher.class)
+          public class EntityMixin {
+            @Inject(method = "shouldRender", at = @At("HEAD"), cancellable = true)
+            private void hide(Entity e, net.minecraft.client.render.Frustum f, double x, double y, double z, CallbackInfoReturnable<Boolean> cir) {
+              if ((Kedi5Client.ON[4] && e instanceof MobEntity) || (Kedi5Client.ON[5] && e instanceof ItemEntity)
+                  || (Kedi5Client.ON[7] && e instanceof net.minecraft.entity.ExperienceOrbEntity)
+                  || (Kedi5Client.ON[8] && e instanceof net.minecraft.entity.decoration.ArmorStandEntity)
+                  || (Kedi5Client.ON[25] && e instanceof net.minecraft.entity.decoration.AbstractDecorationEntity)) cir.setReturnValue(false);
+            }
+          }
+          EOF
+          mkdir -p $(dirname src/main/java/com/kedi5/mixin/FogMixin.java)
+          cat > src/main/java/com/kedi5/mixin/FogMixin.java <<'EOF'
+          package com.kedi5.mixin;
+          import com.kedi5.Kedi5Client;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.*;
+          import com.mojang.blaze3d.systems.RenderSystem;
+          @Mixin(net.minecraft.client.render.BackgroundRenderer.class)
+          public class FogMixin {
+            @Inject(method = "applyFog", at = @At("TAIL"))
+            private static void noFog(CallbackInfo ci) {
+              if (Kedi5Client.ON[6]) {
+                RenderSystem.setShaderFogStart(100000f);
+                RenderSystem.setShaderFogEnd(110000f);
+              }
+            }
+          }
+          EOF
+          mkdir -p $(dirname src/main/java/com/kedi5/mixin/CameraMixin.java)
+          cat > src/main/java/com/kedi5/mixin/CameraMixin.java <<'EOF'
+          package com.kedi5.mixin;
+          import com.kedi5.Kedi5Client;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.*;
+          @Mixin(net.minecraft.client.render.GameRenderer.class)
+          public class CameraMixin {
+            @Inject(method = "getFov", at = @At("RETURN"), cancellable = true)
+            private void zoom(CallbackInfoReturnable<Double> cir) {
+              if (Kedi5Client.ON[20]) cir.setReturnValue(cir.getReturnValue() / 4.0);
+            }
+            @Inject(method = "tiltViewWhenHurt", at = @At("HEAD"), cancellable = true)
+            private void noTilt(CallbackInfo ci) { if (Kedi5Client.ON[10]) ci.cancel(); }
+          }
+          EOF
+          mkdir -p $(dirname src/main/java/com/kedi5/mixin/OverlayMixin.java)
+          cat > src/main/java/com/kedi5/mixin/OverlayMixin.java <<'EOF'
+          package com.kedi5.mixin;
+          import com.kedi5.Kedi5Client;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.*;
+          @Mixin(net.minecraft.client.gui.hud.InGameOverlayRenderer.class)
+          public class OverlayMixin {
+            @Inject(method = "renderFireOverlay", at = @At("HEAD"), cancellable = true)
+            private static void noFire(CallbackInfo ci) { if (Kedi5Client.ON[9]) ci.cancel(); }
+          }
+          EOF
+          mkdir -p $(dirname src/main/java/com/kedi5/mixin/BossMixin.java)
+          cat > src/main/java/com/kedi5/mixin/BossMixin.java <<'EOF'
+          package com.kedi5.mixin;
+          import com.kedi5.Kedi5Client;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.*;
+          @Mixin(net.minecraft.client.gui.hud.BossBarHud.class)
+          public class BossMixin {
+            @Inject(method = "render", at = @At("HEAD"), cancellable = true)
+            private void boss(CallbackInfo ci) { if (Kedi5Client.ON[21]) ci.cancel(); }
+          }
+          EOF
+          mkdir -p $(dirname src/main/java/com/kedi5/mixin/HudMixin.java)
+          cat > src/main/java/com/kedi5/mixin/HudMixin.java <<'EOF'
+          package com.kedi5.mixin;
+          import com.kedi5.Kedi5Client;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.*;
+          @Mixin(net.minecraft.client.gui.hud.InGameHud.class)
+          public class HudMixin {
+            @Inject(method = "renderScoreboardSidebar", at = @At("HEAD"), cancellable = true)
+            private void score(CallbackInfo ci) { if (Kedi5Client.ON[22]) ci.cancel(); }
+            @Inject(method = "renderVignetteOverlay", at = @At("HEAD"), cancellable = true)
+            private void vignette(CallbackInfo ci) { if (Kedi5Client.ON[26]) ci.cancel(); }
+          }
+          EOF
+          mkdir -p $(dirname src/main/java/com/kedi5/mixin/LabelMixin.java)
+          cat > src/main/java/com/kedi5/mixin/LabelMixin.java <<'EOF'
+          package com.kedi5.mixin;
+          import com.kedi5.Kedi5Client;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.*;
+          @Mixin(net.minecraft.client.render.entity.EntityRenderer.class)
+          public class LabelMixin {
+            @Inject(method = "renderLabelIfPresent", at = @At("HEAD"), cancellable = true)
+            private void label(CallbackInfo ci) { if (Kedi5Client.ON[23]) ci.cancel(); }
+          }
+          EOF
+          mkdir -p $(dirname src/main/java/com/kedi5/mixin/BeaconMixin.java)
+    
